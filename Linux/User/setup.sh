@@ -106,7 +106,14 @@ User_setup() {
 			gsettings set org.gnome.desktop.interface cursor-theme "$os_id"_cursors
 		fi
 
-		gsettings set org.gnome.desktop.interface text-scaling-factor 1.25
+		gsettings set org.gnome.mutter experimental-features "['scale-monitor-framebuffer']"
+		MONITORS=$(gdctl show | grep -oP '(?<=Monitor )\S+')
+		TOTAL_COUNT=$(echo "$MONITORS" | grep -c .)
+		if [ "$TOTAL_COUNT" -eq 1 ] && ! echo "$MONITORS" | grep -qiE '^(Virtual|VNC|RDP|Dummy|X11|Wayland)'; then
+			gdctl set --logical-monitor --primary --scale 1.25 --monitor "$MONITORS"
+		fi
+
+		gsettings set org.gnome.desktop.interface text-scaling-factor 1.15
 		gsettings set org.gnome.desktop.interface clock-show-date true
 		gsettings set org.gnome.desktop.interface show-battery-percentage true
 		gsettings set org.gnome.desktop.interface clock-show-seconds true
