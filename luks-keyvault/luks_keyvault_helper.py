@@ -218,6 +218,34 @@ def drop_caches() -> None:
         pass
 
 
+def get_mapper_mounts(mapper_name: str, mount_point: str) -> list[str]:
+    """Return all active mount points for the configured mount_point or /dev/mapper/<mapper_name>."""
+    targets: list[str] = []
+    seen: set[str] = set()
+    dev_real = os.path.realpath(f"/dev/mapper/{mapper_name}") if Path(f"/dev/mapper/{mapper_name}").exists() else ""
+    mp_real = os.path.realpath(mount_point)
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                src, dst = parts[0], parts[1]
+                src_real = os.path.realpath(src) if src.startswith("/") else src
+                dst_real = os.path.realpath(dst)
+                if (
+                    dst_real == mp_real
+                    or src == f"/dev/mapper/{mapper_name}"
+                    or (dev_real and src_real == dev_real)
+                ):
+                    if dst_real not in seen:
+                        seen.add(dst_real)
+                        targets.append(dst_real)
+    except OSError:
+        pass
+    return targets
+
+
 def cmd_lock(cfg: dict, force_lazy: bool = False) -> None:
     mapper = cfg["MAPPER_NAME"]
     mp = cfg["MOUNT_POINT"]
@@ -225,26 +253,25 @@ def cmd_lock(cfg: dict, force_lazy: bool = False) -> None:
 
     run_cmd(["sync"])
 
-    if is_mounted(mp):
+    for target_mp in get_mapper_mounts(mapper, mp):
         unmounted = False
         for attempt in range(4):
-            proc = run_cmd(["umount", mp])
+            proc = run_cmd(["umount", target_mp])
             if proc.returncode == 0:
                 unmounted = True
                 break
             time.sleep(0.25)
 
         if not unmounted and force_lazy:
-            proc = run_cmd(["umount", "-l", mp])
+            proc = run_cmd(["umount", "-l", target_mp])
             unmounted = proc.returncode == 0
 
         if not unmounted:
-            # Report what is holding the mount point if fuser exists
             holder = ""
             if shutil.which("fuser"):
-                fp = run_cmd(["fuser", "-m", mp])
+                fp = run_cmd(["fuser", "-m", target_mp])
                 holder = fp.stdout.decode("utf-8", errors="replace").strip()
-            msg = "Không thể unmount vì có tiến trình đang dùng keyfile"
+            msg = f"Không thể unmount {target_mp} vì có tiến trình đang dùng"
             if holder:
                 msg += f" (PID: {holder})"
             errors.append(msg)

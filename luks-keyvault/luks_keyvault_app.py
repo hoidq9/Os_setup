@@ -604,12 +604,13 @@ class KeyVaultWindow(Adw.ApplicationWindow):
 
 
 class KeyVaultApp(Adw.Application):
-    def __init__(self, start_hidden: bool = False):
+    def __init__(self, start_hidden: bool = False, smart_autostart: bool = False):
         super().__init__(
             application_id=APP_ID,
             flags=Gio.ApplicationFlags.FLAGS_NONE,
         )
         self.start_hidden = start_hidden
+        self.smart_autostart = smart_autostart
         self.window: KeyVaultWindow | None = None
         self.session_bus: Gio.DBusConnection | None = None
         self.system_bus: Gio.DBusConnection | None = None
@@ -626,11 +627,28 @@ class KeyVaultApp(Adw.Application):
         if not self._monitors_started:
             self._monitors_started = True
             self._setup_dbus_monitors()
+        if self.smart_autostart:
+            self.smart_autostart = False
+            threading.Thread(target=self._autostart_check_worker, daemon=True).start()
+            return
         self.refresh_status()
         if not self.start_hidden:
             self.present_window()
         else:
             self.start_hidden = False
+
+    def _autostart_check_worker(self) -> None:
+        # Chờ ngắn cho desktop/KWin ổn định sau khi đăng nhập
+        time.sleep(0.8)
+        st = call_helper(["status"], timeout=15)
+        GLib.idle_add(self._apply_status, st, None)
+        # Chỉ tự hiện cửa sổ nếu a.img đang khóa (hoặc chưa cấu hình)
+        if st.get("ok") and st.get("mounted") and st.get("mapper_open"):
+            return
+        GLib.idle_add(self.present_window)
+        for wait_sec in (0.3, 0.5):
+            time.sleep(wait_sec)
+            raise_window_via_kwin(self.session_bus)
 
     def present_window(self) -> None:
         if self.window is None:
@@ -911,7 +929,10 @@ def main() -> None:
     start_hidden = "--background" in sys.argv
     if start_hidden:
         sys.argv.remove("--background")
-    app = KeyVaultApp(start_hidden=start_hidden)
+    smart_autostart = "--autostart" in sys.argv
+    if smart_autostart:
+        sys.argv.remove("--autostart")
+    app = KeyVaultApp(start_hidden=start_hidden, smart_autostart=smart_autostart)
     sys.exit(app.run(sys.argv))
 
 

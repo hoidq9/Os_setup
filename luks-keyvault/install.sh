@@ -97,13 +97,13 @@ Categories=Utility;Security;
 StartupWMClass=io.github.luks_keyvault
 EOF
 
-# 6. Autostart chạy nền theo dõi Win+L & đóng nắp
+# 6. Autostart: tự hiện GUI nếu a.img đang khóa (vd sau shutdown), mở xong tự ẩn & chạy nền canh Meta+L / đóng nắp
 cat > "$USER_HOME/.config/autostart/luks-keyvault.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=LUKS KeyVault Monitor
-Comment=Theo dõi khóa màn hình / đóng nắp để đóng hẳn LUKS2
-Exec=$USER_HOME/.local/bin/luks-keyvault --background
+Comment=Mở khóa LUKS2 bằng FIDO2 & theo dõi khóa màn hình / đóng nắp để đóng hẳn LUKS2
+Exec=$USER_HOME/.local/bin/luks-keyvault --autostart
 Icon=changes-prevent-symbolic
 Terminal=false
 X-GNOME-Autostart-enabled=true
