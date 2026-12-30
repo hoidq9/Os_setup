@@ -2,3 +2,6 @@ Linux/logs/
 Linux/DE.txt
 Windows/logs/
 Linux/DesktopEnvironment.txt
+luks-keyvault/__pycache__
+luks-keyvault/mnt
+luks-keyvault/a.img
