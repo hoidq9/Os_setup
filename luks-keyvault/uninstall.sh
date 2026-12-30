@@ -7,6 +7,10 @@ USER_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 echo "=== Gỡ cài đặt LUKS KeyVault ==="
 echo "(Không xóa file a.img hay keyfile của bạn!)"
 
+systemctl --user disable --now luks-keyvault-logout.service 2>/dev/null || true
+rm -f "$USER_HOME/.config/systemd/user/luks-keyvault-logout.service"
+systemctl --user daemon-reload 2>/dev/null || true
+
 rm -f "$USER_HOME/.local/bin/luks-keyvault"
 rm -f "$USER_HOME/.local/bin/luks-keyvault-raise.js"
 rm -f "$USER_HOME/.local/share/applications/io.github.luks_keyvault.desktop"

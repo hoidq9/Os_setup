@@ -14,6 +14,7 @@ LUKS KeyVault — GUI (GTK4 + Libadwaita) & D-Bus Auto-Lock Monitor.
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -30,6 +31,137 @@ APP_ID = "io.github.luks_keyvault"
 HELPER_PATH = "/usr/local/libexec/luks-keyvault-helper"
 KWIN_RAISE_JS = os.path.expanduser("~/.local/bin/luks-keyvault-raise.js")
 KWIN_SCRIPT_PLUGIN = "luks_keyvault_raise"
+
+SNI_INTROSPECTION_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <method name="Activate">
+      <arg type="i" name="x" direction="in"/>
+      <arg type="i" name="y" direction="in"/>
+    </method>
+    <method name="SecondaryActivate">
+      <arg type="i" name="x" direction="in"/>
+      <arg type="i" name="y" direction="in"/>
+    </method>
+    <method name="ContextMenu">
+      <arg type="i" name="x" direction="in"/>
+      <arg type="i" name="y" direction="in"/>
+    </method>
+    <signal name="NewIcon"/>
+    <signal name="NewTitle"/>
+    <signal name="NewToolTip"/>
+  </interface>
+</node>
+"""
+
+
+class StatusNotifierTray:
+    """Native KDE Plasma StatusNotifierItem tray icon over Session D-Bus (no extra deps)."""
+
+    OBJECT_PATH = "/StatusNotifierItem"
+    INTERFACE = "org.kde.StatusNotifierItem"
+
+    def __init__(self, app: "KeyVaultApp", bus: Gio.DBusConnection):
+        self.app = app
+        self.bus = bus
+        self.unlocked = False
+        self.icon_name = "changes-prevent-symbolic"
+        self.tooltip_title = "LUKS KeyVault"
+        self.tooltip_body = "Đã khóa an toàn — Click để mở GUI"
+        self._reg_id = 0
+        self._watcher_id = 0
+
+        try:
+            node_info = Gio.DBusNodeInfo.new_for_xml(SNI_INTROSPECTION_XML)
+            iface_info = node_info.lookup_interface(self.INTERFACE)
+            self._reg_id = self.bus.register_object(
+                self.OBJECT_PATH,
+                iface_info,
+                self._handle_method_call,
+                self._handle_get_property,
+                None,
+            )
+            self._register_with_watcher()
+            self._watcher_id = Gio.bus_watch_name_on_connection(
+                self.bus,
+                "org.kde.StatusNotifierWatcher",
+                Gio.BusNameWatcherFlags.NONE,
+                lambda *_: self._register_with_watcher(),
+                None,
+            )
+            log("Đã tạo icon khay hệ thống KDE (StatusNotifierItem).")
+        except Exception as exc:
+            log(f"Không thể tạo icon khay hệ thống: {exc}")
+
+    def _register_with_watcher(self) -> None:
+        try:
+            self.bus.call_sync(
+                "org.kde.StatusNotifierWatcher",
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+                "RegisterStatusNotifierItem",
+                GLib.Variant("(s)", [self.bus.get_unique_name()]),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+        except Exception:
+            pass
+
+    def _handle_method_call(self, _conn, _sender, _path, _iface, method_name, _params, invocation):
+        if method_name == "Activate":
+            GLib.idle_add(self.app.toggle_window)
+        elif method_name == "SecondaryActivate":
+            if self.unlocked:
+                GLib.idle_add(lambda: (self.app.lock_vault("tray"), False)[1])
+            else:
+                GLib.idle_add(lambda: (self.app.present_window(), False)[1])
+        elif method_name == "ContextMenu":
+            GLib.idle_add(lambda: (self.app.present_window(), False)[1])
+        invocation.return_value(None)
+
+    def _handle_get_property(self, _conn, _sender, _path, _iface, prop_name):
+        if prop_name == "Category":
+            return GLib.Variant("s", "SystemServices")
+        if prop_name == "Id":
+            return GLib.Variant("s", "luks-keyvault")
+        if prop_name == "Title":
+            return GLib.Variant("s", "LUKS KeyVault")
+        if prop_name == "Status":
+            return GLib.Variant("s", "Active")
+        if prop_name == "IconName":
+            return GLib.Variant("s", self.icon_name)
+        if prop_name == "ItemIsMenu":
+            return GLib.Variant("b", False)
+        if prop_name == "ToolTip":
+            return GLib.Variant("(sa(iiay)ss)", (self.icon_name, [], self.tooltip_title, self.tooltip_body))
+        return None
+
+    def set_state(self, unlocked: bool) -> None:
+        self.unlocked = unlocked
+        new_icon = "changes-allow-symbolic" if unlocked else "changes-prevent-symbolic"
+        new_body = (
+            "LUKS2 đang mở — Click: hiện/ẩn • Click giữa: đóng ngay"
+            if unlocked
+            else "Đã khóa an toàn — Click để mở khóa bằng FIDO2"
+        )
+        changed = (new_icon != self.icon_name) or (new_body != self.tooltip_body)
+        self.icon_name = new_icon
+        self.tooltip_body = new_body
+        if changed and self._reg_id:
+            try:
+                self.bus.emit_signal(None, self.OBJECT_PATH, self.INTERFACE, "NewIcon", None)
+                self.bus.emit_signal(None, self.OBJECT_PATH, self.INTERFACE, "NewToolTip", None)
+            except Exception:
+                pass
 
 
 def log(msg: str) -> None:
@@ -614,12 +746,41 @@ class KeyVaultApp(Adw.Application):
         self.window: KeyVaultWindow | None = None
         self.session_bus: Gio.DBusConnection | None = None
         self.system_bus: Gio.DBusConnection | None = None
+        self.tray: StatusNotifierTray | None = None
         self.inhibit_fd: int | None = None
         self._monitors_started = False
         self._lock_busy = threading.Lock()
+        self._logout_done = False
         self._last_lock_ts = 0.0
         self._last_unlock_ts = 0.0
         self.hold()  # Keep alive for D-Bus lock/unlock monitoring even when window is hidden
+
+    def do_shutdown(self):
+        self._sync_lock_on_exit("app-shutdown")
+        Adw.Application.do_shutdown(self)
+
+    def _sync_lock_on_exit(self, reason: str) -> None:
+        if self._logout_done:
+            return
+        self._logout_done = True
+        log(f"[{reason}] Đang khóa KeePassXC và đóng hẳn LUKS2 trước khi thoát phiên...")
+        with self._lock_busy:
+            try:
+                lock_keepassxc(self.session_bus, reason)
+            except Exception as exc:
+                log(f"[{reason}] Lỗi khóa KeePassXC: {exc}")
+            time.sleep(0.25)
+            st = call_helper(["lock"], timeout=12)
+            if not st.get("ok"):
+                log(f"[{reason}] Lock lần 1 lỗi ({st.get('error')}), thử force-lazy...")
+                st = call_helper(["lock", "--force-lazy"], timeout=12)
+            log(f"[{reason}] Kết quả đóng LUKS2: ok={st.get('ok')} {st.get('message', st.get('error', ''))}")
+            self._release_sleep_inhibit()
+
+    def _on_unix_termination(self, sig_name: str) -> bool:
+        self._sync_lock_on_exit(f"logout:{sig_name}")
+        self.quit()
+        return False
 
     def do_activate(self):
         if self.window is None:
@@ -657,6 +818,14 @@ class KeyVaultApp(Adw.Application):
         self.window.present()
         GLib.timeout_add(120, lambda: (raise_window_via_kwin(self.session_bus), False)[1])
 
+    def toggle_window(self) -> bool:
+        if self.window is not None and self.window.get_visible():
+            self.window.set_visible(False)
+        else:
+            self.refresh_status()
+            self.present_window()
+        return False
+
     # ---- D-Bus auto-lock / auto-unlock monitoring ----
     def _setup_dbus_monitors(self) -> None:
         try:
@@ -672,6 +841,7 @@ class KeyVaultApp(Adw.Application):
                 None,
             )
             log("Đã đăng ký theo dõi ScreenSaver.ActiveChanged (Win+L).")
+            self.tray = StatusNotifierTray(self, self.session_bus)
         except Exception as exc:
             log(f"Không thể kết nối Session D-Bus: {exc}")
 
@@ -687,10 +857,31 @@ class KeyVaultApp(Adw.Application):
                 self._on_prepare_for_sleep,
                 None,
             )
+            self.system_bus.signal_subscribe(
+                "org.freedesktop.login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForShutdown",
+                "/org/freedesktop/login1",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_prepare_for_shutdown,
+                None,
+            )
             self._acquire_sleep_inhibit()
-            log("Đã đăng ký theo dõi login1.PrepareForSleep (đóng nắp / suspend).")
+            log("Đã đăng ký theo dõi login1.PrepareForSleep & PrepareForShutdown.")
         except Exception as exc:
             log(f"Không thể kết nối System D-Bus: {exc}")
+
+        # Bắt tín hiệu logout / kết thúc phiên (SIGTERM, SIGHUP, SIGINT)
+        for sig, name in (
+            (signal.SIGTERM, "SIGTERM"),
+            (signal.SIGHUP, "SIGHUP"),
+            (signal.SIGINT, "SIGINT"),
+        ):
+            try:
+                GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, self._on_unix_termination, name)
+            except Exception as exc:
+                log(f"Không thể đăng ký signal {name}: {exc}")
 
     def _acquire_sleep_inhibit(self) -> None:
         if self.system_bus is None or self.inhibit_fd is not None:
@@ -760,6 +951,12 @@ class KeyVaultApp(Adw.Application):
             self._acquire_sleep_inhibit()
             GLib.idle_add(self.refresh_status)
 
+    def _on_prepare_for_shutdown(self, _conn, _sender, _path, _iface, _signal, params, _data):
+        going_down = bool(params.unpack()[0])
+        if going_down:
+            log("PrepareForShutdown(True) → Khóa KeePassXC & đóng hẳn LUKS2.")
+            threading.Thread(target=self._sync_lock_on_exit, args=("prepare-shutdown",), daemon=True).start()
+
     def _on_screen_unlocked_worker(self) -> None:
         # Đợi KScreenLocker đóng hẳn lớp khóa trên Wayland để KWin nhận focus chuẩn
         time.sleep(0.4)
@@ -798,6 +995,8 @@ class KeyVaultApp(Adw.Application):
             self.window.update_status(st)
             if banner_msg:
                 self.window.show_banner(banner_msg)
+        if self.tray and st.get("ok"):
+            self.tray.set_state(bool(st.get("mounted") and st.get("mapper_open")))
         return False
 
     def refresh_status(self) -> None:

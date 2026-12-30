@@ -110,6 +110,28 @@ X-GNOME-Autostart-enabled=true
 X-KDE-autostart-after=panel
 EOF
 
+# 7. Systemd user unit đảm bảo đóng hẳn LUKS2 khi LOGOUT (ổn định hơn bắt SIGTERM trong GUI)
+mkdir -p "$USER_HOME/.config/systemd/user"
+cat > "$USER_HOME/.config/systemd/user/luks-keyvault-logout.service" <<EOF
+[Unit]
+Description=Close LUKS KeyVault cleanly on graphical session logout
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/bin/pkexec /usr/local/libexec/luks-keyvault-helper lock --force-lazy
+TimeoutStopSec=15
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+
+systemctl --user daemon-reload || true
+systemctl --user enable --now luks-keyvault-logout.service || true
+
 echo
 echo "Cài đặt hoàn tất!"
 echo "1. Mở ứng dụng: $USER_HOME/.local/bin/luks-keyvault (hoặc tìm 'LUKS KeyVault' trong menu)"
